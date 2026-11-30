@@ -13,16 +13,18 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="조율실">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+KR:wght@400;500;600;700&display=swap">
 <style>
+/* Fonts ship with the app (no outside requests). Korean text uses the phone's own system font. */
+@font-face{font-family:"IBM Plex Mono";font-style:normal;font-weight:400;font-display:swap;src:url(fonts/plexmono-400.woff2) format("woff2")}
+@font-face{font-family:"IBM Plex Mono";font-style:normal;font-weight:500;font-display:swap;src:url(fonts/plexmono-500.woff2) format("woff2")}
+@font-face{font-family:"IBM Plex Mono";font-style:normal;font-weight:600;font-display:swap;src:url(fonts/plexmono-600.woff2) format("woff2")}
 /* Layout: one instrument bench — readout (meter + strobe) on top, instrument-specific panel below, trace at the bottom. */
 :root{
   --bg:#eceeec; --panel:#ffffff; --sunk:#f4f5f3; --ink:#1a1e20; --muted:#5b6569; --line:#d3d8d6;
   --accent:#9b2a34; --accent-ink:#ffffff;
   --ok:#1d8656; --warn:#b97f0c; --bad:#c03d2a;
   --ivory:#fbfaf6; --ebony:#22262a; --ebony-ink:#d9dcd8;
-  --font-ui:"IBM Plex Sans KR",system-ui,-apple-system,"Malgun Gothic",sans-serif;
+  --font-ui:system-ui,-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic",sans-serif;
   --font-num:"IBM Plex Mono",ui-monospace,Consolas,monospace;
   color-scheme:light;
 }
@@ -92,6 +94,11 @@ svg.meter{width:100%;height:auto;display:block}
 .range .btn{padding:3px 10px;font-size:12px}
 canvas{display:block;width:100%;border-radius:8px;background:var(--sunk)}
 #strobe{height:72px}
+.wf-wrap{display:flex;flex-direction:column;gap:6px;min-width:0}
+.wf-scale{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--muted)}
+.wf-scale span:nth-child(2){color:var(--ok)}
+#wf{height:340px;background:var(--sunk)}
+.mode-piano .meter,.mode-piano #strobe,.mode-piano #historyPanel{display:none}
 
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;display:flex;flex-direction:column;gap:14px}
 .panel-head{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px}
@@ -156,6 +163,7 @@ button,.btn,.tab,.key,.str{touch-action:manipulation}
   .meter-col{gap:6px}
   .range .btn{padding:6px 12px}
   #strobe{height:56px}
+  #wf{height:min(46vh,380px)}
   .panel{padding:14px}
   .kbd{height:150px}
   .key.w{width:21px;height:144px}
@@ -218,8 +226,13 @@ button,.btn,.tab,.key,.str{touch-action:manipulation}
     </div>
     <div class="meter-col">
       <svg class="meter" id="meter" viewBox="0 0 400 225" aria-label="센트 미터"></svg>
+      <div class="wf-wrap" id="wfWrap" hidden>
+        <div class="wf-scale"><span>♭ 낮음</span><span>정확</span><span>높음 ♯</span></div>
+        <canvas id="wf" aria-label="음정 파형: 중앙에 머물면 정확"></canvas>
+      </div>
       <div class="range"><span class="label">눈금</span>
         <button class="btn on" data-range="50">±50¢</button>
+        <button class="btn" data-range="25">±25¢</button>
         <button class="btn" data-range="10">±10¢</button>
       </div>
       <canvas id="strobe" aria-label="스트로브 표시: 멈추면 정확"></canvas>
@@ -258,7 +271,7 @@ button,.btn,.tab,.key,.str{touch-action:manipulation}
     <p class="tip">충분히 불어 악기를 데운 뒤 A4 또는 B♭4로 맞추세요. 음이 <b>높으면 헤드조인트를 조금 빼고</b>, <b>낮으면 밀어 넣습니다</b>. 그다음 저·중·고 음역(예: A4, A5, D6)을 확인해 보세요. 숨의 세기와 입술 각도도 음정을 바꾸므로, 평소 연주하는 세기로 측정하는 것이 좋습니다.</p>
   </section>
 
-  <section class="panel">
+  <section class="panel" id="historyPanel">
     <div class="panel-head"><h2>음정 추이</h2><span class="summary">최근 약 15초 · 세로 범위 ±25¢</span></div>
     <canvas id="history"></canvas>
   </section>
@@ -415,6 +428,26 @@ function startTest(){
   const out=ctx.createGain(); out.gain.value=0.06; out.connect(ctx.destination);
   const mix=ctx.createGain(); mix.gain.value=0.5; mix.connect(hp); mix.connect(out);
   const t=ctx.currentTime;
+  if(state.mode==='piano'){ // four struck notes, each closer to pitch; two slightly detuned strings beat like a unison
+    const strikes=4, gap=2.6;
+    for(let k=0;k<strikes;k++){
+      const ts=t+k*gap, frac=k/(strikes-1), f=start*Math.pow(goal/start,frac);
+      const env=ctx.createGain(); env.connect(mix);
+      env.gain.setValueAtTime(0,ts); env.gain.linearRampToValueAtTime(1,ts+0.01); env.gain.setTargetAtTime(0.0001,ts+0.05,0.9);
+      [0,(1-frac)*3+0.6].forEach(det=>{
+        [1,0.5,0.3,0.18].forEach((amp,i)=>{
+          const o=ctx.createOscillator(), g=ctx.createGain();
+          o.frequency.value=f*(i+1)*Math.pow(2,det/1200); g.gain.value=amp*0.5;
+          o.connect(g); g.connect(env); o.start(ts); o.stop(ts+gap);
+          testNodes.push(o,g);
+        });
+      });
+      testNodes.push(env);
+    }
+    const end=ctx.createConstantSource(); end.start(t); end.stop(t+strikes*gap);
+    end.onended=()=>{ if(state.source==='test') stopSources(); };
+    testNodes.push(end,mix,out); setSource('test'); return;
+  }
   [1,0.5,0.33,0.2,0.12].forEach((amp,i)=>{
     const o=ctx.createOscillator(), g=ctx.createGain();
     o.frequency.setValueAtTime(start*(i+1),t);
@@ -466,17 +499,17 @@ function analyze(){
   if(rms<gate()) return noSignal();
   const r=yin(seg,sr,cfg.min,cfg.max);
   if(!r || r.clarity<0.7) return noSignal();
-  onPitch(refine(buf, ctx.sampleRate, r.freq));
+  onPitch(refine(buf, ctx.sampleRate, r.freq), rms);
 }
 function noSignal(){
-  curCents=null;
+  curCents=null; wfPush(null,0);
   if(performance.now()-lastPitchAt>1200){
     $('#readout').classList.add('idle'); pitchHist=[]; stableWin=[];
     if(state.source!=='none') $('#status').textContent='소리를 기다리는 중';
     markNow(null);
   }
 }
-function onPitch(f){
+function onPitch(f,rms){
   const cfg=INSTR[state.mode];
   const mf=69+12*Math.log2(f/state.a4);
   if(pitchHist.length && Math.abs(mf-median(pitchHist))>0.45) pitchHist=[];
@@ -495,6 +528,7 @@ function onPitch(f){
   else smoothCents+=0.4*(c-smoothCents);
   lastPitchAt=performance.now();
   curCents=smoothCents;
+  wfPush(1200*Math.log2(f/tf), rms||0);
   render(target,fs,tf,smoothCents,m);
   if(state.mode==='piano' && Math.abs(c)<60){
     stableWin.push(c); if(stableWin.length>8) stableWin.shift();
@@ -547,7 +581,7 @@ function buildMeter(){
   const tol=Math.min(state.tol,state.range);
   const [x1,y1]=polar(-tol,R-14),[x2,y2]=polar(tol,R-14);
   mk('path',{d:`M${x1} ${y1} A ${R-14} ${R-14} 0 0 1 ${x2} ${y2}`,class:'zone','stroke-width':16,fill:'none'});
-  const step=state.range===50?5:1, major=state.range===50?25:5, mid=state.range===50?10:2;
+  const [step,mid,major]={50:[5,10,25],25:[1,5,25],10:[1,2,5]}[state.range];
   for(let c=-state.range;c<=state.range+1e-9;c+=step){
     const isMaj=Math.abs(c%major)<1e-9, isMid=Math.abs(c%mid)<1e-9;
     const len=isMaj?20:isMid?13:7;
@@ -610,10 +644,67 @@ let histTick=0;
 function frame(t){
   requestAnimationFrame(frame);
   const dt=Math.min(0.1,(t-lastT)/1000); lastT=t;
-  drawStrobe(dt); drawHistory();
+  if(state.mode==='piano') drawWaterfall(); else { drawStrobe(dt); drawHistory(); }
 }
 // analysis runs on its own clock so it keeps going even when frames are throttled
-setInterval(()=>{ if(state.source!=='none' && ctx){ analyze(); hist.push(curCents); if(hist.length>250) hist.shift(); } }, 60);
+// analysis runs on its own clock (keeps going when frames are throttled) and adapts to the device's speed
+let anaCost=8;
+(function tick(){
+  const t0=performance.now();
+  if(state.source!=='none' && ctx){ analyze(); hist.push(curCents); if(hist.length>250) hist.shift();
+    anaCost=anaCost*0.9+(performance.now()-t0)*0.1; }
+  setTimeout(tick, Math.max(25, Math.min(120, anaCost*1.6)));
+})();
+
+/* ---------- piano waterfall: pitch trace rising from the bottom, center = in tune ---------- */
+const wfC=$('#wf'), wctx=wfC.getContext('2d'), WF_SECONDS=6;
+let wf=[], wfPeak=1e-4;
+function wfPush(c,a){
+  const t=performance.now()/1000;
+  if(c!=null){ wfPeak=Math.max(a, wfPeak*0.985); }
+  if(c==null && wf.length && wf[wf.length-1].c==null) return;
+  wf.push({t,c,a}); while(wf.length && t-wf[0].t>WF_SECONDS+0.5) wf.shift();
+}
+function drawWaterfall(){
+  if(state.mode!=='piano') return;
+  const d=fit(wfC), w=wfC.width, h=wfC.height, R=state.range, pad=10*d;
+  const X=c=>w/2+Math.max(-R,Math.min(R,c))/R*(w/2-pad);
+  wctx.clearRect(0,0,w,h);
+  // in-tune column
+  const tol=Math.min(state.tol,R);
+  wctx.fillStyle=css('--ok'); wctx.globalAlpha=0.22; wctx.fillRect(X(-tol),0,X(tol)-X(-tol),h); wctx.globalAlpha=1;
+  // grid
+  const [step,,major]={50:[10,0,50],25:[5,0,25],10:[2,0,10]}[R];
+  wctx.lineWidth=1*d; wctx.font=`${10*d}px IBM Plex Mono, monospace`; wctx.textAlign='center';
+  for(let c=-R;c<=R;c+=step){
+    const x=Math.round(X(c))+0.5;
+    wctx.strokeStyle= c===0? css('--ok') : css('--line'); wctx.globalAlpha= c===0?0.9:1;
+    wctx.beginPath(); wctx.moveTo(x,0); wctx.lineTo(x,h); wctx.stroke(); wctx.globalAlpha=1;
+    if(c!==0 && c!==-R && c!==R){ wctx.fillStyle=css('--muted'); wctx.fillText((c>0?'+':'')+c, x, 13*d); }
+  }
+  // trace
+  const now=performance.now()/1000, spd=h/WF_SECONDS, ok=css('--ok'), acc=css('--accent');
+  wctx.lineCap='round';
+  for(let i=1;i<wf.length;i++){
+    const p=wf[i-1], q=wf[i];
+    if(p.c==null||q.c==null||q.t-p.t>0.4||Math.abs(q.c-p.c)>8) continue;
+    const y1=h-(now-p.t)*spd, y2=h-(now-q.t)*spd; if(y2<0) continue;
+    const loud=Math.min(1,q.a/wfPeak), age=1-(now-q.t)/WF_SECONDS;
+    wctx.strokeStyle= Math.abs(q.c)<=state.tol? ok : acc;
+    wctx.globalAlpha=Math.max(0.15,(0.35+0.65*loud)*(0.4+0.6*age));
+    wctx.lineWidth=(2+4*loud)*d;
+    wctx.beginPath(); wctx.moveTo(X(p.c),y1); wctx.lineTo(X(q.c),y2); wctx.stroke();
+  }
+  wctx.globalAlpha=1;
+  // current position cursor at the bottom
+  const last=wf[wf.length-1];
+  if(last && last.c!=null && now-last.t<0.5){
+    const x=X(last.c), inTol=Math.abs(last.c)<=state.tol;
+    wctx.fillStyle= inTol? ok : acc;
+    wctx.fillRect(x-5*d,h-14*d,10*d,14*d);
+    if(Math.abs(last.c)>R){ wctx.font=`bold ${14*d}px IBM Plex Mono, monospace`; wctx.fillText(last.c>0?'▶':'◀', last.c>0?w-12*d:12*d, h-20*d); }
+  }
+}
 
 /* ---------- piano keyboard ---------- */
 const WK=22, isBlack=m=>[1,3,6,8,10].includes(m%12);
@@ -693,6 +784,7 @@ function setMode(mode){
   $('#panel-strings').hidden = !cfg.strings;
   $('#panel-flute').hidden = mode!=='flute';
   state.tol=cfg.tol; $('#tol').value=String(cfg.tol);
+  document.body.classList.toggle('mode-piano', mode==='piano'); $('#wfWrap').hidden = mode!=='piano'; wf=[];
   if(cfg.strings) buildStrings();
   if(mode==='flute') buildFlute();
   buildMeter(); refreshLocks(); renderIdleTarget();

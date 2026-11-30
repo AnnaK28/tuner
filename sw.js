@@ -1,7 +1,8 @@
 // Offline support: app files are precached; fonts are cached the first time they load.
-const VERSION = 'tuner-v1';
+const VERSION = 'tuner-v2';
 const APP = ['./', './index.html', './manifest.webmanifest',
-  './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/apple-touch-icon.png'];
+  './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/apple-touch-icon.png',
+  './fonts/plexmono-400.woff2', './fonts/plexmono-500.woff2', './fonts/plexmono-600.woff2'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => c.addAll(APP)).then(() => self.skipWaiting()));
