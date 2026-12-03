@@ -370,14 +370,14 @@ function refine(full, sr, f0){
 }
 
 /* ---------- audio graph ---------- */
-let ctx=null, hp, analyser, buf, half, stream=null, micNode=null, testNodes=[], fileNode=null, toneNodes=[];
+let ctx=null, hp, analyser, buf, half, quarter, stream=null, micNode=null, testNodes=[], fileNode=null, toneNodes=[];
 function ensureCtx(){
   if(!ctx){
     ctx=new (window.AudioContext||window.webkitAudioContext)();
     hp=ctx.createBiquadFilter(); hp.type='highpass'; hp.frequency.value=22; hp.Q.value=0.7;
-    analyser=ctx.createAnalyser(); analyser.fftSize=8192; analyser.smoothingTimeConstant=0;
+    analyser=ctx.createAnalyser(); analyser.fftSize=16384; analyser.smoothingTimeConstant=0;
     hp.connect(analyser);
-    buf=new Float32Array(analyser.fftSize); half=new Float32Array(analyser.fftSize/2);
+    buf=new Float32Array(analyser.fftSize); half=new Float32Array(4096); quarter=new Float32Array(4096);
   }
   if(ctx.state==='suspended') ctx.resume();
 }
@@ -506,29 +506,42 @@ function analyze(){
   analyser.getFloatTimeDomainData(buf);
   const cfg=INSTR[state.mode];
   let seg, sr=ctx.sampleRate;
-  if(state.mode==='piano'){ // 2x decimation: long window for bass, affordable CPU
-    for(let i=0;i<half.length;i++) half[i]=(buf[2*i]+buf[2*i+1])*0.5;
+  const N=buf.length, recent=buf.subarray(N-8192);
+  if(state.mode==='piano'){ // 2x decimation of the last 8192 samples (~0.17 s)
+    for(let i=0;i<4096;i++) half[i]=(recent[2*i]+recent[2*i+1])*0.5;
     seg=half; sr/=2;
-  } else seg=buf.subarray(buf.length-4096);
+  } else seg=buf.subarray(N-4096);
   let ss=0; for(let i=0;i<seg.length;i++) ss+=seg[i]*seg[i];
   const rms=Math.sqrt(ss/seg.length);
   const holding=performance.now()-lastPitchAt<400;
   if(rms<gate()*(holding?0.3:1)) return noSignal();
-  const r=yin(seg,sr,cfg.min,cfg.max);
+  let r=yin(seg,sr,cfg.min,cfg.max);
   if(!r || r.clarity<(holding?0.5:0.7)) return noSignal();
-  onPitch(refine(buf, ctx.sampleRate, r.freq), rms);
+  if(state.mode==='piano' && r.freq<200){ // bass: look at twice as long (~0.34 s) for a steadier period
+    for(let i=0;i<4096;i++) quarter[i]=(buf[4*i]+buf[4*i+1]+buf[4*i+2]+buf[4*i+3])*0.25;
+    const r2=yin(quarter, ctx.sampleRate/4, 26, 450);
+    if(r2 && r2.clarity>=0.5 && Math.abs(1200*Math.log2(r2.freq/r.freq))<80) r=r2;
+  }
+  onPitch(refine(recent, ctx.sampleRate, r.freq), rms);
 }
 function noSignal(){
   curCents=null; wfPush(null,0);
   if(performance.now()-lastPitchAt>1200){
-    $('#readout').classList.add('idle'); pitchHist=[]; stableWin=[];
+    $('#readout').classList.add('idle'); pitchHist=[]; stableWin=[]; gateHist=[]; gateRej=0;
     if(state.source!=='none') $('#status').textContent='소리를 기다리는 중';
     markNow(null);
   }
 }
+let gateHist=[], gateRej=0;
 function onPitch(f,rms){
   const cfg=INSTR[state.mode];
   const mf=69+12*Math.log2(f/state.a4);
+  // drop sudden jumps (>15¢ from the recent run); accept them once they persist (a real new pitch)
+  if(gateHist.length>=3 && Math.abs(mf-median(gateHist))*100>15){
+    if(++gateRej<4){ lastPitchAt=performance.now(); return; }
+    gateHist=[];
+  }
+  gateRej=0; gateHist.push(mf); if(gateHist.length>7) gateHist.shift();
   if(pitchHist.length && Math.abs(mf-median(pitchHist))>0.45) pitchHist=[];
   pitchHist.push(mf); if(pitchHist.length>5) pitchHist.shift();
   const m=median(pitchHist);
@@ -676,15 +689,16 @@ let anaCost=8;
 /* ---------- piano waterfall: pitch trace rising from the bottom, center = in tune ---------- */
 const wfC=$('#wf'), wctx=wfC.getContext('2d'), WF_SECONDS=6;
 let wf=[], wfPeak=1e-4;
-let wfRaw=[], wfTarget=null;
+let wfTarget=null, wfEma=0, wfLastT=0;
 function wfPush(c,a,target){
   const t=performance.now()/1000;
-  if(c==null){ wfRaw=[]; if(wf.length && wf[wf.length-1].c==null) return; }
+  if(c==null){ if(wf.length && wf[wf.length-1].c==null) return; }
   else{
-    if(target!==wfTarget){ wfRaw=[]; wfTarget=target; }
     wfPeak=Math.max(a, wfPeak*0.985);
-    wfRaw.push(c); if(wfRaw.length>3) wfRaw.shift();
-    if(wfRaw.length===3) c=median(wfRaw);   // drop single-frame glitches, keep the wave
+    // short (~0.12 s) smoothing: removes jitter, keeps beats and drift visible
+    if(target!==wfTarget || t-wfLastT>0.8){ wfEma=c; wfTarget=target; }
+    else wfEma+=(1-Math.exp(-(t-wfLastT)/0.12))*(c-wfEma);
+    wfLastT=t; c=wfEma;
   }
   wf.push({t,c,a,g:target}); while(wf.length && t-wf[0].t>WF_SECONDS+0.5) wf.shift();
 }
@@ -708,15 +722,18 @@ function drawWaterfall(){
   // trace
   const now=performance.now()/1000, spd=h/WF_SECONDS, ok=css('--ok'), acc=css('--accent');
   wctx.lineCap='round'; wctx.lineJoin='round';
-  for(let i=1;i<wf.length;i++){
-    const p=wf[i-1], q=wf[i];
-    if(p.c==null||q.c==null||q.t-p.t>0.5||p.g!==q.g) continue;
-    const y1=h-(now-p.t)*spd, y2=h-(now-q.t)*spd; if(y2<0) continue;
+  let p=null;
+  for(let i=0;i<wf.length;i++){
+    const q=wf[i]; if(q.c==null) continue;
+    const prev=p; p=q;
+    if(!prev||q.t-prev.t>0.8||prev.g!==q.g) continue;   // bridge short dropouts within the same note
+    const pp=prev;
+    const y1=h-(now-pp.t)*spd, y2=h-(now-q.t)*spd; if(y2<0) continue;
     const loud=Math.min(1,q.a/wfPeak), age=1-(now-q.t)/WF_SECONDS;
     wctx.strokeStyle= Math.abs(q.c)<=state.tol? ok : acc;
     wctx.globalAlpha=Math.max(0.35,(0.6+0.4*loud)*(0.55+0.45*age));
     wctx.lineWidth=(1.5+0.8*loud)*d;
-    wctx.beginPath(); wctx.moveTo(X(p.c),y1); wctx.lineTo(X(q.c),y2); wctx.stroke();
+    wctx.beginPath(); wctx.moveTo(X(pp.c),y1); wctx.lineTo(X(q.c),y2); wctx.stroke();
   }
   wctx.globalAlpha=1;
   // current position cursor at the bottom
